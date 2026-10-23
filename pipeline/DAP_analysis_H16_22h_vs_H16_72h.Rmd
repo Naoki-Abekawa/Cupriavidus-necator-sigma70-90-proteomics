@@ -1,0 +1,243 @@
+---
+title: "Differentially abundant proteins: wild-type H16 at 72 h versus growth phase"
+author: "Naoki Abekawa"
+---
+
+This notebook uses limma to identify differentially abundant protein groups in wild-type *Cupriavidus necator* H16 at 72 h relative to the growth phase. The analysis uses the preprocessed protein-group intensity matrix on the log2 scale, with three replicate samples per condition. Growth-phase samples were collected at an OD600 of approximately 1.0 and retain the `22h` sample labels; the other samples were collected at 72 h.
+
+The linear model includes the growth-phase and 72-h wild-type samples. This notebook tests the `H16_72h - H16_22h` contrast; positive log2 fold changes indicate higher abundance at 72 h.
+
+Differentially abundant protein groups are defined by a Benjamini–Hochberg-adjusted P value ≤ 0.05 and an absolute log2 fold change ≥ 1.
+
+```{r}
+#--------------------------------------------------
+# Load packages.
+#--------------------------------------------------
+library(readxl)
+library(tidyverse)
+library(limma)
+library(ggrepel)
+library(dplyr)
+
+# Create a design matrix with one column per sample group and no intercept.
+create_design_matrix <- function(groups) {
+  group <- factor(groups)  # Encode sample groups as a factor.
+  design <- model.matrix(~ 0 + group)  # Construct a design matrix without an intercept.
+  colnames(design) <- levels(group)  # Use group names as design-matrix column names.
+  return(design)
+}
+
+# Combine distinct annotation values into a colon-separated character string.
+combine_values <- function(x) {
+  x_unique <- unique(x)  # Retain distinct values in their original order.
+  if (length(x_unique) == 1) {
+# Return the single distinct value as character, preserving NA if present.
+    return(as.character(x_unique))
+  } else {
+# Remove missing values before concatenating the remaining distinct values.
+    x_unique <- x_unique[!is.na(x_unique)]
+    return(paste(x_unique, collapse = ":"))
+  }
+}
+
+# Extract sample intensities and assign protein-group identifiers as row names.
+prepare_expression_matrix <- function(data, sample_columns, protein_column) {
+  expression_matrix <- as.matrix(data[, sample_columns])  # Extract sample columns as a matrix.
+  rownames(expression_matrix) <- data[[protein_column]]  # Use protein-group identifiers as row names.
+  return(expression_matrix)
+}
+
+# Estimate differential protein abundance using limma.
+run_differential_expression <- function(expression_matrix, design, contrast_formula) {
+  fit <- lmFit(expression_matrix, design)  # Fit a linear model for each protein group.
+  contrast <- makeContrasts(contrast_formula, levels = design)  # Define the contrast between groups.
+  fit2 <- contrasts.fit(fit, contrast)  # Apply the contrast to the fitted model.
+  fit2 <- eBayes(fit2)  # Apply empirical Bayes moderation.
+  results <- topTable(fit2, adjust.method = "fdr", number = Inf)  # Retrieve all results with FDR-adjusted P values.
+  results <- results %>% mutate(Protein.Group = rownames(results))  # Retain protein-group identifiers as a column.
+  return(results)
+}
+
+# Create a design matrix with one column per sample group and no intercept.
+create_design_matrix <- function(groups) {
+  group <- factor(groups)  # Encode sample groups as a factor.
+  design <- model.matrix(~ 0 + group)  # Construct a design matrix without an intercept.
+  colnames(design) <- levels(group)  # Use group names as design-matrix column names.
+  return(design)
+}
+
+# Extract sample intensities and assign protein-group identifiers as row names.
+prepare_expression_matrix <- function(data, sample_columns, protein_column) {
+  expression_matrix <- as.matrix(data[, sample_columns])  # Extract sample columns as a matrix.
+  rownames(expression_matrix) <- data[[protein_column]]  # Use protein-group identifiers as row names.
+  return(expression_matrix)
+}
+
+# Estimate differential protein abundance using limma.
+run_differential_expression <- function(expression_matrix, design, contrast_formula) {
+  fit <- lmFit(expression_matrix, design)  # Fit a linear model for each protein group.
+  contrast <- makeContrasts(contrast_formula, levels = design)  # Define the contrast between groups.
+  fit2 <- contrasts.fit(fit, contrast)  # Apply the contrast to the fitted model.
+  fit2 <- eBayes(fit2)  # Apply empirical Bayes moderation.
+  results <- topTable(fit2, adjust.method = "fdr", number = Inf)  # Retrieve all results with FDR-adjusted P values.
+  results <- results %>% mutate(Protein.Group = rownames(results))  # Retain protein-group identifiers as a column.
+  return(results)
+}
+
+# Plot log2 fold changes against -log10 adjusted P values.
+create_volcano_plot <- function(results,
+  adj_pval_threshold = 0.05,
+  logFC_threshold = 1,
+  title = "Volcano Plot",
+  label_count = 10,
+  x_limits = c(-8, 8)) {
+
+# Check that the required result columns are present.
+  required_cols <- c("Protein.Group", "adj.P.Val", "logFC")
+
+  if (!all(required_cols %in% colnames(results))) {
+    stop("The input 'results' must contain 'Protein.Group', 'adj.P.Val', and 'logFC' columns.")
+  }
+
+# Classify abundance changes using adjusted P-value and fold-change thresholds.
+  plot_data <- results %>%
+    mutate(
+      regulation = case_when(
+        adj.P.Val <= adj_pval_threshold & logFC >= logFC_threshold ~ "Upregulated",
+        adj.P.Val <= adj_pval_threshold & logFC <= -logFC_threshold ~ "Downregulated",
+        TRUE ~ "Not Significant"
+      ),
+      regulation = factor(
+        regulation,
+        levels = c("Downregulated", "Not Significant", "Upregulated")
+      ),
+      neg_log10_adj_pval = -log10(pmax(adj.P.Val, .Machine$double.xmin))
+    )
+
+# Select significant protein groups with the lowest adjusted P values for labeling.
+  label_data <- plot_data %>%
+    filter(regulation != "Not Significant") %>%
+    arrange(adj.P.Val) %>%
+    head(label_count)
+
+# Generate the volcano plot.
+  volcano_plot <- ggplot(plot_data, aes(x = logFC, y = neg_log10_adj_pval)) +
+    geom_point(
+      aes(color = regulation),
+      size = 2,
+      alpha = 0.8
+    ) +
+    scale_color_manual(
+      name = paste0(
+        "adj.P.Val <= ", adj_pval_threshold,
+        " & |logFC| >= ", logFC_threshold
+      ),
+      values = c(
+        "Downregulated" = "blue",
+        "Not Significant" = "grey",
+        "Upregulated" = "red"
+      )
+    ) +
+    scale_x_continuous(
+      breaks = seq(-8, 8, by = 2),
+      minor_breaks = seq(-8, 8, by = 1)
+    ) +
+    coord_cartesian(
+      xlim = x_limits
+    ) +
+    geom_text_repel(
+      data = label_data,
+      aes(label = Protein.Group),
+      size = 3,
+      box.padding = 0.5,
+      point.padding = 0.5,
+      max.overlaps = Inf
+    ) +
+    labs(
+      title = title,
+      x = "Log2 Fold Change",
+      y = "-Log10(adj.P.Val)"
+    ) +
+    geom_vline(
+      xintercept = c(-logFC_threshold, logFC_threshold),
+      linetype = "dashed",
+      color = "black"
+    ) +
+    geom_hline(
+      yintercept = -log10(adj_pval_threshold),
+      linetype = "dashed",
+      color = "black"
+    ) +
+    theme_minimal()
+
+  return(volcano_plot)
+}
+```
+
+```{r}
+# Load protein-group intensities and select the wild-type comparison samples.
+file_path <- "data/protein_data_mean.rds"
+protein_data_mean <- readRDS(file_path)
+protein_data_mean_22h <- protein_data_mean[, c(1:4, 20:22), drop = FALSE]
+groups <- rep(c("H16_22h", "H16_72h"), each = 3)
+
+# Construct the design matrix for the two sample groups.
+design <- create_design_matrix(groups)
+
+# Prepare the protein-group intensity matrix.
+sample_columns <- 2:7  # Indices of the sample columns.
+protein_column <- "Protein.Group"  # Column containing protein-group identifiers.
+expression_matrix <-
+  prepare_expression_matrix(protein_data_mean_22h, sample_columns, protein_column)
+
+time_DEG <- "H16_72h - H16_22h"
+
+# Test differential protein abundance for the specified contrast.
+contrast_formula <- time_DEG
+DEG_results <- run_differential_expression(expression_matrix, design, contrast_formula)
+
+
+# Retain protein groups with adjusted P <= 0.05 and absolute log2 fold change >= 1.
+DEG_significant_proteins <- DEG_results %>% filter(adj.P.Val <= 0.05, abs(logFC) >= 1)
+
+
+# Generate the volcano plot.
+create_volcano_plot(DEG_results, adj_pval_threshold = 0.05, logFC_threshold = 1,
+  title = time_DEG, label_count = 0)
+
+# Generate the volcano plot.
+volcano_plot <- create_volcano_plot(
+  DEG_results,
+  adj_pval_threshold = 0.05,
+  logFC_threshold = 1,
+  title = time_DEG,
+  label_count = 0
+)
+volcano_plot
+```
+
+```{r}
+# Save the volcano plot as a 300-dpi PNG image.
+ggsave(
+  filename = "volcano_plot_tall_H16_72h_vs_22h.png",
+  plot = volcano_plot,
+  width = 5,
+  height = 4,
+  dpi = 300
+)
+```
+
+```{r}
+# Join the complete result table to the source protein-group annotations and intensities.
+DEG_results_annotation <- DEG_results %>% dplyr::left_join(protein_data_mean, by = "Protein.Group")
+```
+
+```{r}
+# Save the annotated results and the complete and significant result tables.
+data_dir <- file.path("data", "H16_72h_vs_H16_22h")
+
+dir.create(data_dir, recursive = TRUE, showWarnings = FALSE)
+write.csv(DEG_results_annotation, "DEG_results_annotation_H16_72h_vs_H16_22h.csv")
+saveRDS(DEG_results, file.path(data_dir, "DEG_results_.rds"))
+saveRDS(DEG_significant_proteins, file.path(data_dir, "DEG_significant_proteins.rds"))
+```
