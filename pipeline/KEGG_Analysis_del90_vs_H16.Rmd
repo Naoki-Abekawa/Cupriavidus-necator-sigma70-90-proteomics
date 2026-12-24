@@ -1,0 +1,317 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+This notebook performs KEGG pathway enrichment for proteins with altered abundance in the CN_sigma90 deletion strain relative to H16. It uses the results of the corresponding differential protein abundance analysis.
+
+```{r}
+# Load packages for data manipulation, KEGG enrichment, and plotting.
+library(tidyverse)  # Load dplyr, readr, stringr, tidyr, and ggplot2.
+library(limma)
+library(ggplot2)
+library(scales)
+```
+
+```{r}
+# Load the protein-to-locus reference annotation.
+df_ref <- read.csv("../raw_data/df_ref.csv")
+# Locate the upstream results for the CN_sigma90 deletion strain versus H16.
+data_dir <- file.path("data", "del90vsH16")
+dir.create(data_dir, recursive = TRUE, showWarnings = FALSE)
+# Load complete results and significant proteins from the upstream analysis.
+DEG_results <- readRDS(file.path(data_dir, "DEG_results.rds"))
+DEG_significant_proteins <- readRDS(
+  file.path(data_dir, "DEG_significant_proteins.rds")
+)
+```
+
+```{r}
+# Map protein-group entries to locus tags for pathway enrichment.
+# Split grouped accessions, discard unmapped entries, and retain distinct protein-locus pairs.
+
+DEG_results_annotation <- DEG_results %>%
+  dplyr::select(Protein.Group, logFC, adj.P.Val) %>%
+  tidyr::separate_rows(Protein.Group, sep = ";") %>%
+  dplyr::left_join(df_ref, by = "Protein.Group") %>%
+  dplyr::filter(!is.na(locus_tag)) %>%
+  dplyr::distinct(Protein.Group, locus_tag, .keep_all = TRUE)
+
+# Apply the same annotation procedure to the significant protein subset.
+DEG_significant_proteins_annotation <- DEG_significant_proteins %>%
+  dplyr::select(Protein.Group, logFC, adj.P.Val) %>%
+  tidyr::separate_rows(Protein.Group, sep = ";") %>%
+  dplyr::left_join(df_ref, by = "Protein.Group") %>%
+  dplyr::filter(!is.na(locus_tag)) %>%
+  dplyr::distinct(Protein.Group, locus_tag, .keep_all = TRUE)
+
+# Retain each target locus tag once for the combined enrichment test.
+target_gene_list_all <- DEG_significant_proteins_annotation %>%
+  dplyr::distinct(locus_tag) %>%
+  dplyr::pull(locus_tag)
+
+# Select locus tags for proteins with increased abundance (log2 fold change >= 1).
+target_genes_up_df <- DEG_significant_proteins_annotation %>%
+  dplyr::filter(logFC >= 1) %>%
+  dplyr::distinct(locus_tag)
+
+target_gene_list_up <- target_genes_up_df$locus_tag
+
+# Select locus tags for proteins with decreased abundance (log2 fold change <= -1).
+target_genes_down_df <- DEG_significant_proteins_annotation %>%
+  dplyr::filter(logFC <= -1) %>%
+  dplyr::distinct(locus_tag)
+
+target_gene_list_down <- target_genes_down_df$locus_tag
+
+# Use locus tags in the complete annotated results as the enrichment background.
+universe_list <- DEG_results_annotation %>%
+  dplyr::filter(!is.na(locus_tag)) %>%
+  dplyr::pull(locus_tag) %>%
+  unique()
+
+# Test KEGG pathway enrichment for all, increased, and decreased protein sets.
+# Use KEGG organism code "reh" for Cupriavidus necator H16.
+
+# Test the combined set of locus tags associated with significant proteins.
+kegg_result_all <- kegga(
+  de = target_gene_list_all,
+  universe = universe_list,
+  species.KEGG = "reh"
+)
+
+df_kegg_enrichment_all <- kegg_result_all %>%
+  tibble::rownames_to_column(var = "PathwayID") %>%
+  dplyr::arrange(P.DE) %>%
+  dplyr::mutate(Direction = "All")
+
+# Test locus tags associated with increased protein abundance.
+kegg_result_up <- kegga(
+  de = target_gene_list_up,
+  universe = universe_list,
+  species.KEGG = "reh"
+)
+
+df_kegg_enrichment_up <- kegg_result_up %>%
+  tibble::rownames_to_column(var = "PathwayID") %>%
+  dplyr::arrange(P.DE) %>%
+  dplyr::mutate(Direction = "Up")
+
+# Test locus tags associated with decreased protein abundance.
+kegg_result_down <- kegga(
+  de = target_gene_list_down,
+  universe = universe_list,
+  species.KEGG = "reh"
+)
+
+df_kegg_enrichment_down <- kegg_result_down %>%
+  tibble::rownames_to_column(var = "PathwayID") %>%
+  dplyr::arrange(P.DE) %>%
+  dplyr::mutate(Direction = "Down")
+```
+
+```{r}
+# Select up to 10 pathways per direction with 5-100 background locus tags and P.DE < 0.05.
+# P.DE is an unadjusted P value; qscore stores -log10(P.DE), not a q value.
+# Count is the number of target locus tags in each pathway.
+df_bar_up <- df_kegg_enrichment_up %>%
+  dplyr::mutate(
+    qscore = -log10(P.DE),
+    Count = DE
+  ) %>%
+  dplyr::filter(N >= 5, N <= 100) %>%
+  dplyr::filter(P.DE <= 0.05) %>%
+  dplyr::arrange(P.DE) %>%
+  dplyr::slice_head(n = 10) %>%
+  dplyr::mutate(
+    Pathway = stringr::str_remove(Pathway, " - Cupriavidus necator H16"),
+    Pathway = stringr::str_wrap(Pathway, width = 28)
+  )
+
+# Apply the same selection and label formatting to the decreased-abundance set.
+df_bar_down <- df_kegg_enrichment_down %>%
+  dplyr::mutate(
+    qscore = -log10(P.DE),
+    Count = DE
+  ) %>%
+  dplyr::filter(N >= 5, N <= 100) %>%
+  dplyr::filter(P.DE < 0.05) %>%
+  dplyr::arrange(P.DE) %>%
+  dplyr::slice_head(n = 10) %>%
+  dplyr::mutate(
+    Pathway = stringr::str_remove(Pathway, " - Cupriavidus necator H16"),
+    Pathway = stringr::str_wrap(Pathway, width = 28)
+  )
+```
+
+```{r}
+# Plot target counts by pathway, ordered by -log10(P.DE) and colored by P.DE.
+plot_kegg_bar_count <- function(df_bar, title_text = NULL) {
+  ggplot(
+    df_bar,
+    aes(
+      x = Count,
+      y = reorder(Pathway, qscore),
+      fill = P.DE
+    )
+  ) +
+    geom_col(width = 0.85) +
+    scale_fill_gradient(
+      low = "#d95f5f",
+      high = "#3b82bd",
+      name = "p-value",
+      limits = c(0, 0.03),
+      breaks = c(0.01, 0.02, 0.03),
+      labels = scales::label_number(accuracy = 0.01),
+      oob = scales::squish,
+      guide = guide_colorbar(reverse = FALSE)
+    ) +
+    labs(
+      x = "Count",
+      y = NULL,
+      title = title_text
+    ) +
+    theme_bw(base_family = "sans") +
+    theme(
+      panel.grid.major.x = element_line(color = "grey85", linewidth = 0.4),
+      panel.grid.major.y = element_line(color = "grey90", linewidth = 0.4),
+      panel.grid.minor = element_blank(),
+      axis.text = element_text(color = "black", size = 11),
+      axis.title = element_text(size = 12),
+      plot.title = element_text(face = "bold", size = 14),
+      legend.title = element_text(size = 11),
+      legend.text = element_text(size = 10)
+    )
+}
+
+# Generate plots for the increased- and decreased-abundance protein sets.
+p_up   <- plot_kegg_bar_count(df_bar_up, "Up-regulated")
+p_down <- plot_kegg_bar_count(df_bar_down, "Down-regulated")
+
+p_up
+p_down
+```
+
+```{r}
+# Save results, enrichment inputs, plotting data, and figures.
+
+# Create the comparison-specific output directory.
+output_dir <- file.path("output", "del90vsH16")
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+# Save differential protein abundance results and annotated tables.
+
+write.csv(
+  DEG_results,
+  file.path(output_dir, "DEG_results.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  DEG_results_annotation,
+  file.path(output_dir, "DEG_results_annotation.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  DEG_significant_proteins_annotation,
+  file.path(output_dir, "DEG_significant_proteins_annotation.csv"),
+  row.names = FALSE
+)
+
+# Save target locus-tag lists and the enrichment background.
+
+write.csv(
+  data.frame(locus_tag = target_gene_list_all),
+  file.path(output_dir, "target_gene_list_all.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  data.frame(locus_tag = target_gene_list_up),
+  file.path(output_dir, "target_gene_list_up.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  data.frame(locus_tag = target_gene_list_down),
+  file.path(output_dir, "target_gene_list_down.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  data.frame(locus_tag = universe_list),
+  file.path(output_dir, "universe_list.csv"),
+  row.names = FALSE
+)
+
+# Save pathway enrichment results for all three protein sets.
+
+write.csv(
+  df_kegg_enrichment_all,
+  file.path(output_dir, "KEGG_enrichment_all.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  df_kegg_enrichment_up,
+  file.path(output_dir, "KEGG_enrichment_up.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  df_kegg_enrichment_down,
+  file.path(output_dir, "KEGG_enrichment_down.csv"),
+  row.names = FALSE
+)
+
+# Save the pathway tables used for plotting.
+
+write.csv(
+  df_bar_up,
+  file.path(output_dir, "KEGG_barplot_data_up.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  df_bar_down,
+  file.path(output_dir, "KEGG_barplot_data_down.csv"),
+  row.names = FALSE
+)
+
+# Export increased- and decreased-abundance pathway plots as PNG files.
+
+ggsave(
+  filename = file.path(output_dir, "KEGG_Pathway_UP_bar.png"),
+  plot = p_up,
+  width = 6,
+  height = 6,
+  dpi = 300
+)
+
+ggsave(
+  filename = file.path(output_dir, "KEGG_Pathway_DOWN_bar.png"),
+  plot = p_down,
+  width = 6,
+  height = 6,
+  dpi = 300
+)
+```
+
+```{r}
+ggsave(
+  filename = file.path(output_dir, "KEGG_Pathway_UP_bar_v2.png"),
+  plot = p_up,
+  width = 6,
+  height = 5,
+  dpi = 300
+)
+ggsave(
+  filename = file.path(output_dir, "KEGG_Pathway_DOWN_bar_v2.png"),
+  plot = p_down,
+  width = 6,
+  height = 5,
+  dpi = 300
+)
+```
+
